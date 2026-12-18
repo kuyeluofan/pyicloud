@@ -8,6 +8,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Build atomic operations for single date alarms and completion of simple
+  finite daily reminders, with explicit record versions and history IDs.
+
 ### Fixed
 
 - Omit unspecified selectors when creating a Reminders recurrence rule.
