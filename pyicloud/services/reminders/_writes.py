@@ -64,6 +64,11 @@ from .models import (
     UrgentPresentationAlarms,
     URLAttachment,
 )
+from .scheduling import (
+    complete_occurrence_operations,
+    is_final_occurrence,
+    notification_operations,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _SCALAR_FIELDS: dict[str, str] = {
@@ -571,9 +576,15 @@ class RemindersWriteAPI:
         all_day: bool = False,
         time_zone: str | None = None,
         parent_reminder_id: str | None = None,
+        *,
+        reminder_id: str | None = None,
     ) -> Reminder:
-        """Create a new Reminder inside a List, optionally as a child reminder."""
-        reminder_uuid = str(uuid.uuid4()).upper()
+        """Create a new Reminder inside a List, optionally with a caller UUID."""
+        if reminder_id is not None:
+            raw_id = _as_raw_id(reminder_id, "Reminder")
+            reminder_uuid = str(uuid.UUID(raw_id)).upper()
+        else:
+            reminder_uuid = str(uuid.uuid4()).upper()
         record_name = f"Reminder/{reminder_uuid}"
 
         title_doc = _encode_crdt_document(title)
@@ -1625,3 +1636,167 @@ class RemindersWriteAPI:
             token_field_name="recurrenceRuleIDs",
             operation_name="Delete recurrence rule",
         )
+
+    def _lookup_ck_records(self, record_names: Sequence[str]) -> list[CKRecord]:
+        """Fetch raw CloudKit records by exact names, preserving order."""
+        resp = self._get_raw().lookup(
+            record_names=list(record_names),
+            zone_id=self._zone_id,
+        )
+        _assert_read_success(resp.records, "Lookup records")
+        found = {
+            rec.recordName: rec
+            for rec in resp.records
+            if isinstance(rec, CKRecord) and rec.recordChangeTag
+        }
+        if len(found) != len(record_names):
+            missing = [n for n in record_names if n not in found]
+            raise LookupError(f"Missing CloudKit records: {missing}")
+        return [found[name] for name in record_names]
+
+    def _lookup_date_alarm_rows(self, root: CKRecord) -> list[CKRecord]:
+        """Return ``[root, alarm, trigger]`` if ``root`` has a linked date alarm."""
+        alarm_ids = root.fields.get_value("AlarmIDs") or []
+        if not alarm_ids:
+            return [root]
+        if len(alarm_ids) != 1:
+            raise ValueError("Expected at most one linked alarm record")
+        alarm_name = _as_record_name(alarm_ids[0], "Alarm")
+        alarm_rec = self._lookup_ck_records([alarm_name])[0]
+        trigger_id = alarm_rec.fields.get_value("TriggerID")
+        if not isinstance(trigger_id, str) or not trigger_id or "/" in trigger_id:
+            raise ValueError("Alarm record is missing a valid TriggerID")
+        trigger_name = f"AlarmTrigger/{trigger_id}"
+        return self._lookup_ck_records([root.recordName, alarm_name, trigger_name])
+
+    def move_to_list(self, reminder: Reminder, target_list_id: str) -> None:
+        """Move an existing reminder to another list within the same zone."""
+        reminder_record_name = self._reminder_record_name(reminder.id)
+        target_record_name = _as_record_name(target_list_id, "List")
+        if reminder.list_id == target_record_name:
+            return
+        current_fields = self._lookup_current_fields(reminder_record_name)
+        now_ms = int(time.time() * 1000)
+        fields: dict[str, Any] = {
+            "List": {
+                "type": "REFERENCE",
+                "value": {"recordName": target_record_name, "action": "VALIDATE"},
+            },
+            "LastModifiedDate": {"type": "TIMESTAMP", "value": now_ms},
+            "ResolutionTokenMap": {
+                "type": "STRING",
+                "value": _merge_resolution_token_map(
+                    current_fields.get_value("ResolutionTokenMap")
+                    if current_fields is not None
+                    else None,
+                    ["list", "lastModifiedDate"],
+                ),
+            },
+        }
+        op = CKModifyOperation(
+            operationType="update",
+            record=self._write_record(
+                record_name=reminder_record_name,
+                record_type="Reminder",
+                record_change_tag=reminder.record_change_tag,
+                fields=fields,
+                parent_record_name=target_record_name,
+            ),
+        )
+        modify_response = self._get_raw().modify(
+            operations=[op],
+            zone_id=self._zone_id,
+        )
+        _assert_modify_success(modify_response, "Move reminder to list")
+        _refresh_record_change_tag(modify_response, reminder, reminder_record_name)
+        reminder.list_id = target_record_name
+        reminder.modified = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+
+    def set_date_notification(
+        self,
+        reminder: Reminder,
+        due_date: datetime | None,
+        *,
+        urgent: bool | None = None,
+        person_id: str | None = None,
+        allow_recurring: bool = False,
+    ) -> Reminder:
+        """Attach, reschedule, or detach a date notification (optionally urgent)."""
+        reminder_record_name = self._reminder_record_name(reminder.id)
+        if due_date is None:
+            if urgent is True:
+                raise ValueError("Cannot enable urgent alarm without a due date")
+            if reminder.urgent and reminder.urgent.enabled:
+                self.set_urgent(reminder, False, person_id=person_id)
+        elif urgent is not None:
+            self.set_urgent(reminder, urgent, person_id=person_id)
+
+        root = self._lookup_ck_records([reminder_record_name])[0]
+        rows = self._lookup_date_alarm_rows(root)
+        if due_date is None and len(rows) == 1:
+            return self._lookup_created_reminder(reminder_record_name)
+        if len(rows) == 3:
+            aid = rows[1].recordName.removeprefix("Alarm/")
+            tid = rows[2].recordName.removeprefix("AlarmTrigger/")
+        else:
+            aid = str(uuid.uuid4()).upper()
+            tid = str(uuid.uuid4()).upper()
+        ops = notification_operations(
+            rows,
+            due_date,
+            alarm_id=aid,
+            trigger_id=tid,
+            allow_recurring=allow_recurring,
+        )
+        modify_response = self._get_raw().modify(
+            operations=ops,
+            zone_id=self._zone_id,
+            atomic=True,
+        )
+        _assert_modify_success(modify_response, "Set date notification")
+        return self._lookup_created_reminder(reminder_record_name)
+
+    def complete_occurrence(
+        self,
+        reminder: Reminder,
+        *,
+        history_id: uuid.UUID | None = None,
+    ) -> tuple[Reminder, Reminder | None]:
+        """Complete the current occurrence of a recurring reminder atomically."""
+        reminder_record_name = self._reminder_record_name(reminder.id)
+        root = self._lookup_ck_records([reminder_record_name])[0]
+        rule_ids = root.fields.get_value("RecurrenceRuleIDs") or []
+        if len(rule_ids) != 1:
+            raise ValueError("Expected exactly one recurrence rule on reminder")
+        rule_name = _as_record_name(rule_ids[0], "RecurrenceRule")
+        rule_rec = self._lookup_ck_records([rule_name])[0]
+
+        final, _ = is_final_occurrence(root, rule_rec)
+        chosen_history = None if final else (history_id or uuid.uuid4())
+        alarm_rows: list[CKRecord] = []
+        if not final and root.fields.get_value("AlarmIDs"):
+            candidate_rows = self._lookup_date_alarm_rows(root)
+            if (
+                len(candidate_rows) == 3
+                and candidate_rows[2].fields.get_value("Type") == "Date"
+            ):
+                alarm_rows = candidate_rows
+
+        ops = complete_occurrence_operations(
+            root,
+            rule_rec,
+            history_id=chosen_history,
+            alarm_rows=alarm_rows,
+        )
+        modify_response = self._get_raw().modify(
+            operations=ops,
+            zone_id=self._zone_id,
+            atomic=True,
+        )
+        _assert_modify_success(modify_response, "Complete recurring occurrence")
+        updated_master = self._lookup_created_reminder(reminder_record_name)
+        created_history: Reminder | None = None
+        if chosen_history is not None:
+            history_record_name = f"Reminder/{str(chosen_history).upper()}"
+            created_history = self._lookup_created_reminder(history_record_name)
+        return updated_master, created_history

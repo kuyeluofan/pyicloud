@@ -37,6 +37,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 import logging
 from typing import Any, Union
+import uuid
 
 from pyicloud.common.cloudkit import CKRecord, CKZoneIDReq
 from pyicloud.common.cloudkit.base import CloudKitExtraMode
@@ -323,6 +324,8 @@ class RemindersService(BaseService):
         all_day: bool = False,
         time_zone: str | None = None,
         parent_reminder_id: str | None = None,
+        *,
+        reminder_id: str | None = None,
     ) -> Reminder:
         """
         Create a reminder and return the hydrated ``Reminder`` model.
@@ -343,6 +346,9 @@ class RemindersService(BaseService):
             parent_reminder_id: Optional parent reminder ID for subtasks.
         """
         context = self._list_context(list_id)
+        extra: dict[str, Any] = {}
+        if reminder_id is not None:
+            extra["reminder_id"] = reminder_id
         return self._apis_for(context)[1].create(
             list_id=context.id,
             title=title,
@@ -354,6 +360,52 @@ class RemindersService(BaseService):
             all_day=all_day,
             time_zone=time_zone,
             parent_reminder_id=parent_reminder_id,
+            **extra,
+        )
+
+    def move_to_list(
+        self,
+        reminder: Reminder,
+        target_list: str | RemindersList,
+    ) -> None:
+        """Move ``reminder`` to another list in the same CloudKit zone."""
+        context = self._list_context(target_list)
+        if (
+            context.scope != reminder.scope
+            or context.zone_name != reminder.zone_name
+            or context.zone_owner != reminder.zone_owner
+        ):
+            raise ValueError("Cannot move reminder across different CloudKit zones")
+        self._apis_for(reminder)[1].move_to_list(reminder, context.id)
+
+    def set_date_notification(
+        self,
+        reminder: Reminder,
+        due_date: datetime | None,
+        *,
+        urgent: bool | None = None,
+        person_id: str | None = None,
+        allow_recurring: bool = False,
+    ) -> Reminder:
+        """Attach, reschedule, or detach a date notification or urgent alarm."""
+        return self._apis_for(reminder)[1].set_date_notification(
+            reminder,
+            due_date,
+            urgent=urgent,
+            person_id=person_id,
+            allow_recurring=allow_recurring,
+        )
+
+    def complete_occurrence(
+        self,
+        reminder: Reminder,
+        *,
+        history_id: uuid.UUID | None = None,
+    ) -> tuple[Reminder, Reminder | None]:
+        """Complete the current occurrence of a recurring reminder atomically."""
+        return self._apis_for(reminder)[1].complete_occurrence(
+            reminder,
+            history_id=history_id,
         )
 
     def update(self, reminder: Reminder) -> None:
