@@ -1483,19 +1483,22 @@ class RemindersWriteAPI:
         set_positions: list[int] | None = None,
     ) -> RecurrenceRule:
         """Create a recurrence rule and link it from Reminder.RecurrenceRuleIDs."""
+        provided: dict[str, Any] = {
+            "frequency": frequency,
+            "interval": interval,
+            "occurrence_count": occurrence_count,
+            "first_day_of_week": first_day_of_week,
+            "days_of_the_week": days_of_the_week,
+            "days_of_the_month": days_of_the_month,
+            "months_of_the_year": months_of_the_year,
+            "weeks_of_the_year": weeks_of_the_year,
+            "days_of_the_year": days_of_the_year,
+            "set_positions": set_positions,
+        }
         validated_rule = self._validated_recurrence_rule(
             recurrence_id="RecurrenceRule/NEW",
             reminder_id=reminder.id,
-            frequency=frequency,
-            interval=interval,
-            occurrence_count=occurrence_count,
-            first_day_of_week=first_day_of_week,
-            days_of_the_week=days_of_the_week,
-            days_of_the_month=days_of_the_month,
-            months_of_the_year=months_of_the_year,
-            weeks_of_the_year=weeks_of_the_year,
-            days_of_the_year=days_of_the_year,
-            set_positions=set_positions,
+            **provided,
         )
         reminder_record_name = self._reminder_record_name(reminder.id)
         recurrence_record_name, modify_response = self._create_linked_child(
@@ -1506,42 +1509,7 @@ class RemindersWriteAPI:
             field_name="RecurrenceRuleIDs",
             token_field_name="recurrenceRuleIDs",
             child_fields={
-                "Reminder": {
-                    "type": "REFERENCE",
-                    "value": {
-                        "recordName": reminder_record_name,
-                        "action": "VALIDATE",
-                    },
-                },
-                "Frequency": {
-                    "type": "INT64",
-                    "value": int(validated_rule.frequency),
-                },
-                "Interval": {"type": "INT64", "value": int(validated_rule.interval)},
-                "OccurrenceCount": {
-                    "type": "INT64",
-                    "value": int(validated_rule.occurrence_count),
-                },
-                "FirstDayOfTheWeek": {
-                    "type": "INT64",
-                    "value": int(validated_rule.first_day_of_week),
-                },
-                "DaysOfTheWeek": encode_days_of_week_field(
-                    validated_rule.days_of_the_week
-                ),
-                "DaysOfTheMonth": encode_int_selector_field(
-                    validated_rule.days_of_the_month
-                ),
-                "MonthsOfTheYear": encode_int_selector_field(
-                    validated_rule.months_of_the_year
-                ),
-                "WeeksOfTheYear": encode_int_selector_field(
-                    validated_rule.weeks_of_the_year
-                ),
-                "DaysOfTheYear": encode_int_selector_field(
-                    validated_rule.days_of_the_year
-                ),
-                "SetPositions": encode_int_selector_field(validated_rule.set_positions),
+                **self._recurrence_fields(validated_rule, provided),
                 "Imported": {"type": "INT64", "value": 0},
                 "Deleted": {"type": "INT64", "value": 0},
             },
@@ -1604,7 +1572,7 @@ class RemindersWriteAPI:
             record_name=recurrence_record_name,
             record_type="RecurrenceRule",
             record_change_tag=recurrence_rule.record_change_tag,
-            fields=self._recurrence_update_fields(recurrence_rule, provided),
+            fields=self._recurrence_fields(validated_rule, provided),
             model_obj=recurrence_rule,
         )
 
@@ -1614,14 +1582,15 @@ class RemindersWriteAPI:
             # An explicit frequency repairs an unrecognised mapped value.
             recurrence_rule.frequency_invalid = False
 
-    def _recurrence_update_fields(
+    def _recurrence_fields(
         self, recurrence_rule: RecurrenceRule, provided: dict[str, Any]
     ) -> dict[str, Any]:
         """Build the CloudKit fields for the explicitly provided values."""
         fields: dict[str, Any] = {}
-        for key, value in provided.items():
-            if value is None:
+        for key, supplied in provided.items():
+            if supplied is None:
                 continue
+            value = getattr(recurrence_rule, key)
             if key == "days_of_the_week":
                 fields["DaysOfTheWeek"] = encode_days_of_week_field(value)
             elif key in _INT_SELECTOR_FIELDS:

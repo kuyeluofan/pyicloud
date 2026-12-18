@@ -2379,6 +2379,35 @@ class TestAdditionalWriteApis:
 
         svc._raw.modify.assert_not_called()
 
+    def test_create_daily_rule_omits_unspecified_selectors(self) -> None:
+        """A daily rule needs no empty selector fields on the wire."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.modify.return_value = self._ok_modify()
+        reminder = Reminder(
+            id="Reminder/DAILY",
+            list_id="List/LIST-001",
+            title="Daily reminder",
+            record_change_tag="ctag-rem",
+        )
+
+        rule = svc.create_recurrence_rule(reminder, occurrence_count=2)
+
+        assert rule.days_of_the_week == []
+        operations = svc._raw.modify.call_args.kwargs["operations"]
+        fields = operations[1].record.fields
+        assert set(fields) == {
+            "Reminder",
+            "Frequency",
+            "Interval",
+            "OccurrenceCount",
+            "FirstDayOfTheWeek",
+            "Imported",
+            "Deleted",
+        }
+        assert fields["OccurrenceCount"].value == 2
+        assert fields["Frequency"].value == int(RecurrenceFrequency.DAILY)
+
     def test_create_update_delete_recurrence_rule(self) -> None:
         """Creating, updating, and deleting recurrence rules works."""
         svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
@@ -2404,6 +2433,7 @@ class TestAdditionalWriteApis:
                 RecurrenceDayOfWeek(day_of_the_week=4, week_number=1),
             ],
             days_of_the_month=[1, 15],
+            months_of_the_year=[],
         )
         assert rr.id.startswith("RecurrenceRule/")
         assert rr.frequency == RecurrenceFrequency.WEEKLY
@@ -2414,6 +2444,7 @@ class TestAdditionalWriteApis:
         assert create_fields["Frequency"].value == int(RecurrenceFrequency.WEEKLY)
         assert create_fields["DaysOfTheMonth"].value == [1, 15]
         assert create_fields["MonthsOfTheYear"].type_tag == "EMPTY_LIST"
+        assert "WeeksOfTheYear" not in create_fields
         assert json.loads(create_fields["DaysOfTheWeek"].value) == [
             {"dayOfTheWeek": 2, "weekNumber": 0},
             {"dayOfTheWeek": 4, "weekNumber": 1},
