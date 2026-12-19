@@ -11,7 +11,10 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from pyicloud.common.cloudkit import CKRecord
+from pyicloud.services.reminders._writes import RemindersWriteAPI
 from pyicloud.services.reminders.models import (
+    RecurrenceFrequency,
+    RecurrenceRule,
     Reminder,
     RemindersList,
     UrgentPresentationAlarms,
@@ -685,3 +688,94 @@ def test_scheduling_edge_branches_and_detach_paths() -> None:
     raw.lookup.side_effect = [SimpleNamespace(records=[])]
     with pytest.raises(LookupError, match="Missing"):
         svc.complete_occurrence(rem)
+
+
+def test_delete_recurrence_and_delete_preserve_resolution_token_map() -> None:
+    """Deleting a rule or reminder must merge, not wipe, ResolutionTokenMap."""
+    svc = RemindersService.__new__(RemindersService)
+    raw = MagicMock()
+    svc._raw = raw  # pylint: disable=protected-access
+    svc._reads = MagicMock()  # pylint: disable=protected-access
+    svc._reads._zone_id = None  # pylint: disable=protected-access
+    svc._writes = RemindersWriteAPI(  # pylint: disable=protected-access
+        get_raw=lambda: raw,
+        mapper=MagicMock(),
+        logger=MagicMock(),
+    )
+
+    def _fake_apis(record: object) -> tuple[object, object]:
+        _ = record
+        return svc._reads, svc._writes  # pylint: disable=protected-access
+
+    svc._apis_for = _fake_apis  # type: ignore[assignment,method-assign]  # pylint: disable=protected-access
+
+    existing_map = json.dumps({
+        "map": {
+            "completed": {
+                "counter": 7,
+                "modificationTime": 1.0,
+                "replicaID": "DEV-1",
+            },
+            "recurrenceRuleIDs": {
+                "counter": 4,
+                "modificationTime": 1.0,
+                "replicaID": "DEV-1",
+            },
+            "titleDocument": {
+                "counter": 3,
+                "modificationTime": 1.0,
+                "replicaID": "DEV-1",
+            },
+        }
+    })
+    existing_rec = CKRecord.model_validate({
+        "recordName": "Reminder/R1",
+        "recordType": "Reminder",
+        "recordChangeTag": "t1",
+        "fields": {
+            "ResolutionTokenMap": {"type": "STRING", "value": existing_map},
+            "RecurrenceRuleIDs": {"type": "STRING_LIST", "value": ["RULE-1"]},
+        },
+    })
+    rem = Reminder(
+        id="Reminder/R1",
+        list_id="List/L",
+        title="t",
+        recurrence_rule_ids=["RULE-1"],
+        record_change_tag="t1",
+    )
+    rule_obj = RecurrenceRule(
+        id="RecurrenceRule/RULE-1",
+        reminder_id="Reminder/R1",
+        frequency=RecurrenceFrequency.DAILY,
+        record_change_tag="rt1",
+    )
+
+    # 1. delete_recurrence_rule keeps completed=7, titleDocument=3, bumps rule -> 5
+    raw.lookup.return_value = SimpleNamespace(records=[existing_rec])
+    raw.modify.return_value = SimpleNamespace(
+        records=[
+            CKRecord.model_validate({
+                "recordName": "Reminder/R1",
+                "recordType": "Reminder",
+                "recordChangeTag": "t2",
+                "fields": {},
+            })
+        ]
+    )
+    svc.delete_recurrence_rule(rem, rule_obj)
+    ops = raw.modify.call_args.kwargs["operations"]
+    rem_op = next(op for op in ops if op.record.recordName == "Reminder/R1")
+    merged = json.loads(rem_op.record.fields["ResolutionTokenMap"].value)["map"]
+    assert merged["completed"]["counter"] == 7
+    assert merged["titleDocument"]["counter"] == 3
+    assert merged["recurrenceRuleIDs"]["counter"] == 5
+
+    # 2. delete() must also preserve existing counters and bump deleted -> 1
+    raw.lookup.return_value = SimpleNamespace(records=[existing_rec])
+    svc.delete(rem)
+    del_op = raw.modify.call_args.kwargs["operations"][0]
+    del_merged = json.loads(del_op.record.fields["ResolutionTokenMap"].value)["map"]
+    assert del_merged["completed"]["counter"] == 7
+    assert del_merged["titleDocument"]["counter"] == 3
+    assert del_merged["deleted"]["counter"] == 1

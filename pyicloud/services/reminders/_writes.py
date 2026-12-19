@@ -280,6 +280,16 @@ class RemindersWriteAPI:
             parent=parent,
         )
 
+    def _merged_token_map(self, record_name: str, modified_fields: list[str]) -> str:
+        """Preserve existing ResolutionTokenMap entries and bump ``modified_fields``."""
+        current_fields = self._lookup_current_fields(record_name)
+        return _merge_resolution_token_map(
+            current_fields.get_value("ResolutionTokenMap")
+            if current_fields is not None
+            else None,
+            modified_fields,
+        )
+
     def _build_linked_ids_update_op(
         self,
         *,
@@ -292,16 +302,7 @@ class RemindersWriteAPI:
         now_ms = int(time.time() * 1000)
         modified_fields = [token_field_name, "lastModifiedDate"]
         reminder_record_name = self._reminder_record_name(reminder.id)
-        if field_name == "HashtagIDs":
-            current_fields = self._lookup_current_fields(reminder_record_name)
-            token_map = _merge_resolution_token_map(
-                current_fields.get_value("ResolutionTokenMap")
-                if current_fields is not None
-                else None,
-                modified_fields,
-            )
-        else:
-            token_map = _generate_resolution_token_map(modified_fields)
+        token_map = self._merged_token_map(reminder_record_name, modified_fields)
         return CKModifyOperation(
             operationType="update",
             record=self._write_record(
@@ -892,7 +893,7 @@ class RemindersWriteAPI:
         """Delete a reminder using soft-update (Deleted: 1)."""
         reminder_record_name = self._reminder_record_name(reminder.id)
         fields_mod = ["deleted", "lastModifiedDate"]
-        token_map = _generate_resolution_token_map(fields_mod)
+        token_map = self._merged_token_map(reminder_record_name, fields_mod)
         now_ms = int(time.time() * 1000)
 
         fields: dict[str, Any] = {
@@ -1139,7 +1140,9 @@ class RemindersWriteAPI:
             _as_raw_id(x, "Alarm") for x in (reminder.alarm_ids or [])
         ]
         existing_alarm_ids.append(alarm_uuid)
-        token_map = _generate_resolution_token_map(["alarmIDs", "lastModifiedDate"])
+        token_map = self._merged_token_map(
+            reminder_record_name, ["alarmIDs", "lastModifiedDate"]
+        )
         reminder_op = CKModifyOperation(
             operationType="update",
             record=self._write_record(
