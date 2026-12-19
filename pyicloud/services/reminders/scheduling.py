@@ -200,9 +200,10 @@ def _build_date_notification_ops(
         ]
     data = _component_data(due)
     _nonce(get("ResolutionTokenMap"))
-    changes = _changes(root, ["dueDate", "timeZone", "alarmIDs"])
+    changes = _changes(root, ["dueDate", "timeZone", "allDay", "alarmIDs"])
     changes.update(
         AlarmIDs=_field("STRING_LIST", [alarm_id]),
+        AllDay=_field("INT64", 0),
         DueDate=_field("TIMESTAMP", int(due.timestamp() * 1000)),
         TimeZone=_field("STRING", getattr(due.tzinfo, "key", None)),
     )

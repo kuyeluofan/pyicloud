@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from functools import lru_cache
 import gzip
 import json as _json
@@ -830,7 +831,70 @@ def _merge_resolution_token_map(
             "replicaID": replica,
         }
     data["map"] = tokens
-    return _json.dumps(data, separators=(",", ":"))
+    merged = _json.dumps(data, separators=(",", ":"))
+    assert_resolution_token_monotonic(existing, merged, fields_modified)
+    return merged
+
+
+def assert_resolution_token_monotonic(
+    existing: str | None,
+    updated: str,
+    fields_modified: Sequence[str],
+) -> None:
+    """Verify no existing ResolutionTokenMap key was dropped and modified counters grew.
+
+    Apple Reminders clients compare per-field Lamport counters when merging
+    CloudKit updates; dropping keys or failing to bump modified counters causes
+    iOS/macOS to silently reject the update even though CloudKit accepted it.
+    """
+    new_parsed = _json.loads(updated)
+    new_map = new_parsed.get("map") if isinstance(new_parsed, dict) else None
+    if not isinstance(new_map, dict):
+        raise ValueError("Updated ResolutionTokenMap is missing a valid 'map'")
+
+    old_map: dict[str, object] = {}
+    if existing:
+        try:
+            old_parsed = _json.loads(existing)
+            if isinstance(old_parsed, dict) and isinstance(old_parsed.get("map"), dict):
+                old_map = old_parsed["map"]
+        except ValueError:
+            old_map = {}
+
+    for key, prev_entry in old_map.items():
+        if key not in new_map:
+            raise ValueError(f"ResolutionTokenMap dropped existing key: {key}")
+        if isinstance(prev_entry, dict) and isinstance(new_map[key], dict):
+            try:
+                old_c = int(prev_entry.get("counter", 0))
+                new_c = int(new_map[key].get("counter", 0))
+            except (TypeError, ValueError):
+                continue
+            if new_c < old_c:
+                msg = (
+                    f"ResolutionTokenMap counter regressed for {key}: "
+                    f"{old_c} -> {new_c}"
+                )
+                raise ValueError(msg)
+
+    for key in fields_modified:
+        entry = new_map.get(key)
+        if not isinstance(entry, dict):
+            raise ValueError(f"ResolutionTokenMap missing modified key: {key}")
+        prev = old_map.get(key)
+        old_c = 0
+        if isinstance(prev, dict):
+            try:
+                old_c = int(prev.get("counter", 0))
+            except (TypeError, ValueError):
+                old_c = 0
+        new_c = int(entry.get("counter", 0))
+        if new_c <= old_c:
+            msg = (
+                f"ResolutionTokenMap counter did not advance for {key}: "
+                f"{old_c} -> {new_c}"
+            )
+            raise ValueError(msg)
 
 
 def _generate_resolution_token_map(fields_modified: list[str]) -> str:

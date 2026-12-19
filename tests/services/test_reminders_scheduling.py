@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from pyicloud.common.cloudkit import CKRecord
+from pyicloud.services.reminders._protocol import assert_resolution_token_monotonic
 from pyicloud.services.reminders._writes import RemindersWriteAPI
 from pyicloud.services.reminders.models import (
     RecurrenceFrequency,
@@ -779,3 +780,37 @@ def test_delete_recurrence_and_delete_preserve_resolution_token_map() -> None:
     assert del_merged["completed"]["counter"] == 7
     assert del_merged["titleDocument"]["counter"] == 3
     assert del_merged["deleted"]["counter"] == 1
+
+
+def test_notification_on_all_day_clears_all_day_and_monotonic_guard() -> None:
+    """Converting all-day to timed notification clears AllDay and bumps allDay token."""
+    all_day_root = _reminder(all_day=1)
+    at = datetime(2027, 1, 15, 14, 0, tzinfo=_SHANGHAI)
+    ops = notification_operations([all_day_root], at, alarm_id="A1", trigger_id="T1")
+    root_fields = ops[0].record.fields
+    assert root_fields["AllDay"].value == 0
+    tok = json.loads(root_fields["ResolutionTokenMap"].value)["map"]
+    assert tok["allDay"]["counter"] >= 1
+    assert tok["dueDate"]["counter"] >= 2
+
+    # Monotonic guardrail catches dropped keys and non-advancing counters
+    before = json.dumps({
+        "map": {
+            "completed": {"counter": 5, "modificationTime": 1.0, "replicaID": "D1"},
+            "dueDate": {"counter": 3, "modificationTime": 1.0, "replicaID": "D1"},
+        }
+    })
+    dropped = json.dumps({
+        "map": {"dueDate": {"counter": 4, "modificationTime": 2.0, "replicaID": "D2"}}
+    })
+    with pytest.raises(ValueError, match="dropped existing key: completed"):
+        assert_resolution_token_monotonic(before, dropped, ["dueDate"])
+
+    stalled = json.dumps({
+        "map": {
+            "completed": {"counter": 5, "modificationTime": 2.0, "replicaID": "D2"},
+            "dueDate": {"counter": 3, "modificationTime": 1.0, "replicaID": "D1"},
+        }
+    })
+    with pytest.raises(ValueError, match="did not advance for completed"):
+        assert_resolution_token_monotonic(before, stalled, ["completed"])
